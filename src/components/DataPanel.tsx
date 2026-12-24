@@ -15,7 +15,8 @@ import { timeScale, isTimeScaled, toFileTime } from '../utils/timeScale';
 import {
   applySavitzkyGolay, sgWindowSeconds, recommendSgWindow, SG_WINDOW_WARN_SEC,
 } from '../utils/savitzkyGolay';
-import { autoFilter, butterworthZeroPhase, derivative, medianDt } from '../utils/butterworth';
+import { butterworthZeroPhase, derivative, medianDt } from '../utils/butterworth';
+import { autoSmooth, smoothOnGrid } from '../utils/resample';
 import { outputUnit } from '../utils/calibration';
 import { smoothSeries } from '../utils/graphSmooth';
 import {
@@ -154,19 +155,19 @@ export const DataPanel: React.FC<DataPanelProps> = ({
         // Kinovea と同じ方式。X と Y で別々に最適な遮断周波数を選び、
         // 表示にはその平均を使う（座標軸ごとにノイズ特性が違うことがある）
         if (filterSettings.autoCutoff) {
-          const rx = autoFilter(rawX, dt);
-          const ry = autoFilter(rawY, dt);
+          const rx = autoSmooth(t, rawX, dt);
+          const ry = autoSmooth(t, rawY, dt);
           sx = rx.values;
           sy = ry.values;
           cutoffs[obj.id] = (rx.cutoff + ry.cutoff) / 2;
         } else {
-          sx = butterworthZeroPhase(rawX, dt, filterSettings.cutoffHz);
-          sy = butterworthZeroPhase(rawY, dt, filterSettings.cutoffHz);
+          sx = smoothOnGrid(t, rawX, v => butterworthZeroPhase(v, dt, filterSettings.cutoffHz));
+          sy = smoothOnGrid(t, rawY, v => butterworthZeroPhase(v, dt, filterSettings.cutoffHz));
           cutoffs[obj.id] = filterSettings.cutoffHz;
         }
       } else if (filterSettings.enabled && filterSettings.kind === 'savgol') {
-        sx = applySavitzkyGolay(rawX, filterSettings.windowSize, filterSettings.polynomialOrder);
-        sy = applySavitzkyGolay(rawY, filterSettings.windowSize, filterSettings.polynomialOrder);
+        sx = smoothOnGrid(t, rawX, v => applySavitzkyGolay(v, filterSettings.windowSize, filterSettings.polynomialOrder));
+        sy = smoothOnGrid(t, rawY, v => applySavitzkyGolay(v, filterSettings.windowSize, filterSettings.polynomialOrder));
       }
 
       // --- 中心差分による速度 ---
@@ -249,11 +250,13 @@ export const DataPanel: React.FC<DataPanelProps> = ({
         // 窓より短い塊は smoothSeries が素通しするので、そのまま渡してよい
         if (run.length >= 3) {
           const t = run.map(i => copy[i].timestamp);
-          const sx = smoothSeries(
-            run.map(i => copy[i].objects[obj.id].xM), graphSmoothWindow
+          const sx = smoothOnGrid(
+            t, run.map(i => copy[i].objects[obj.id].xM),
+            v => smoothSeries(v, graphSmoothWindow)
           );
-          const sy = smoothSeries(
-            run.map(i => copy[i].objects[obj.id].yM), graphSmoothWindow
+          const sy = smoothOnGrid(
+            t, run.map(i => copy[i].objects[obj.id].yM),
+            v => smoothSeries(v, graphSmoothWindow)
           );
           const vxs = derivative(sx, t);
           const vys = derivative(sy, t);

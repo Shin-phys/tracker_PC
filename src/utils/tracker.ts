@@ -34,6 +34,7 @@
 import { Rect, Point, TrackingSettings, MarkerMode, ColorKey,
 } from '../types';
 import { FrameSource, RegionSample } from './frameSource';
+import { ColorModel, findColorCenter, measureColorModel } from './colorCenter';
 
 export type TrackState = 'ok' | 'lost' | 'exited';
 
@@ -144,6 +145,12 @@ export class ObjectTracker {
   private vx = 0;          // 直前フレームからの変位 X（予測に使用）
   private vy = 0;
   private hasVelocity = false;
+  /** vx, vy が何秒ぶんの変位か。0 なら不明（1 コマぶんとして扱う） */
+  private stepDt = 0;
+  /** 直前に処理したコマの時刻 [s] */
+  private lastTime: number | null = null;
+  /** 色の重心で追うときの、対象の色。null なら照合で追う */
+  private color: ColorModel | null = null;
 
   private state: TrackState = 'ok';
   private lostStreak = 0;
@@ -269,6 +276,13 @@ export class ObjectTracker {
     this.vx = 0;
     this.vy = 0;
     this.hasVelocity = false;
+    this.stepDt = 0;
+    this.lastTime = null;
+    this.color = null;
+    if (this.cfg.centerMode === 'color') {
+      const wide = src.getRegion(x - w / 2, y - h / 2, w * 2, h * 2);
+      this.color = wide ? measureColorModel(wide, { x, y, width: w, height: h }) : null;
+    }
     this.state = 'ok';
     this.lostStreak = 0;
     this.resid = 0;
@@ -299,8 +313,10 @@ export class ObjectTracker {
    * その 1 コマ目から予測が効く。
    *
    * @param v 1 コマあたりの移動量 [px]
+   * @param dt その 1 コマが何秒か。渡すと、コマ間隔が不ぞろいでも予測が合う
    */
-  public setSeedVelocity(v: Point): void {
+  public setSeedVelocity(v: Point, dt = 0): void {
+    this.stepDt = dt;
     this.vx = v.x;
     this.vy = v.y;
     this.hasVelocity = true;
@@ -423,6 +439,8 @@ export class ObjectTracker {
    * 形の変わらないものが入っていない＝どこへずれても同じくらい一致する。
    */
   public probe(src: FrameSource, at: Point): TemplateProbe | null {
+    // 色で追うときは模様を使わないので、枠が滑る心配はない
+    if (this.color) return { peak: 1, sharpness: 1, offset: 0 };
     return this.probeSize(src, at, Math.max(this.tw, this.th));
   }
 
@@ -451,13 +469,28 @@ export class ObjectTracker {
     return null;
   }
 
-  public update(src: FrameSource): TrackerResult {
+  /** 色の重心で追っているか。色で分けられなかったときは false */
+  public usesColor(): boolean {
+    return this.color !== null;
+  }
+
+  /**
+   * @param time このコマの時刻 [s]。渡すと、コマが抜けて間隔が空いた所でも
+   *   「空いた時間ぶん進んだ位置」を予測する。渡さなければ 1 コマぶんとして扱う
+   */
+  public update(src: FrameSource, time?: number): TrackerResult {
     if (this.state === 'exited') return this.result('exited', 0);
     if (!this.templateMat) return this.result('lost', 0);
 
     // --- 1. 等速度予測 ---
-    const px = this.cx + (this.hasVelocity ? this.vx : 0);
-    const py = this.cy + (this.hasVelocity ? this.vy : 0);
+    const dt = time !== undefined && this.lastTime !== null ? time - this.lastTime : 0;
+    const ratio = dt > 0 && this.stepDt > 0
+      ? Math.min(6, Math.max(0.2, dt / this.stepDt)) : 1;
+    if (time !== undefined) this.lastTime = time;
+    const px = this.cx + (this.hasVelocity ? this.vx * ratio : 0);
+    const py = this.cy + (this.hasVelocity ? this.vy * ratio : 0);
+
+    if (this.color) return this.updateByColor(src, px, py, dt);
 
     // --- 2. 探索窓 ---
     //
@@ -533,6 +566,7 @@ export class ObjectTracker {
       this.lostStreak = 0;
       this.vx = ncx - this.cx;
       this.vy = ncy - this.cy;
+      this.stepDt = dt;
       this.hasVelocity = true;
       this.cx = ncx;
       this.cy = ncy;
@@ -547,6 +581,60 @@ export class ObjectTracker {
       console.error(`[Tracker:${this.objId}] 更新失敗:`, err);
       return this.result('lost', 0);
     }
+  }
+
+  /**
+   * 色のかたまりの重心で 1 コマ更新する。
+   *
+   * 照合と違って窓を広げても「似た模様」へは乗り移らないので、
+   * 最初から上限の広さで探し、見つからなければもう一度だけ倍に広げる。
+   */
+  private updateByColor(src: FrameSource, px: number, py: number, dt: number): TrackerResult {
+    const model = this.color as ColorModel;
+    const cap = Math.max(this.tw, this.th) * Math.max(0.5, this.cfg.searchScale);
+    let hit = null;
+    for (const margin of [cap, cap * 2]) {
+      this.lastSearchPx = margin;
+      const region = src.getRegion(
+        px - this.tw / 2 - margin, py - this.th / 2 - margin,
+        this.tw + margin * 2, this.th + margin * 2
+      );
+      hit = region ? findColorCenter(region, model, { x: px, y: py }) : null;
+      if (hit) break;
+    }
+    if (!hit) {
+      this.lostStreak++;
+      this.hasVelocity = false;
+      this.vx = 0;
+      this.vy = 0;
+      if (this.cfg.stopOnExit
+        && (this.isNearEdge(px, py, src) || (this.lostStreak >= 2 && this.isNearEdge(this.cx, this.cy, src)))) {
+        return this.markExited();
+      }
+      return this.result('lost', 0);
+    }
+
+    // 画面の端で欠けた球は、重心が内側へ寄る。欠けたら打ち切る
+    const m = this.cfg.exitMargin;
+    const b = hit.box;
+    if (this.cfg.stopOnExit && (b.x <= m || b.y <= m
+      || b.x + b.width >= src.width - m || b.y + b.height >= src.height - m)) {
+      return this.markExited();
+    }
+
+    this.lostStreak = 0;
+    // update を同じコマで 2 度呼んでも（枠を置いた直後）、速度を作らない
+    if (dt > 0 || this.lastTime === null) {
+      this.vx = hit.center.x - this.cx;
+      this.vy = hit.center.y - this.cy;
+      this.stepDt = dt;
+      this.hasVelocity = dt > 0;
+    }
+    this.cx = hit.center.x;
+    this.cy = hit.center.y;
+    // 面積が枠を置いたときからどれだけ変わったかを、確からしさとして出す
+    const score = Math.min(hit.area, model.area) / Math.max(hit.area, model.area);
+    return this.result('ok', score);
   }
 
   /**

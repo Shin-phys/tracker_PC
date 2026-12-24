@@ -32,7 +32,10 @@ import {
 import { recalcScale, pixelDistance } from '../utils/calibration';
 import { applyHomography, invertHomography, Matrix3 } from '../utils/homography';
 import { MIN_ROI_SIZE, RECOMMENDED_ROI_SIZE } from '../utils/tracker';
-import { stepFrames, measureFileFps, seekToFrameTime } from '../utils/videoFrame';
+import {
+  stepFrames, measureFileFps, seekToFrameTime, attachFrameTable, sweepFrames,
+} from '../utils/videoFrame';
+import { FrameTable, setFrameTable, shownFrameTime } from '../utils/frameTable';
 import { medianDt } from '../utils/butterworth';
 import {
   nextManualTarget, countManualPoints, manualStepInterval,
@@ -122,6 +125,8 @@ interface VideoCanvasProps {
   onVideoSize?: (s: { width: number; height: number }) => void;
   /** 動画の長さ [s]。時間軸の確認表示に使う */
   onVideoDuration?: (d: number) => void;
+  /** 動画の目次を読み終えたら知らせる（読めない形式・読み込み中は null） */
+  onFrameTable?: (t: FrameTable | null) => void;
   /** グラフのクリックから届くシーク指示。n は連番（同じ時刻の再指示を拾うため） */
   seekRequest?: { t: number; n: number } | null;
   /** 解析区間（始点・終点、ファイル上の時刻 [s]） */
@@ -167,7 +172,7 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
   onSeedPoint,
   historyData, onResetData, onClearTrail, onFlushHistory, isPlaying, setIsPlaying,
   fpsSettings, setFpsSettings,
-  isLineCalibrating, setIsLineCalibrating, onVideoSize, onVideoDuration, seekRequest, pauseAt,
+  isLineCalibrating, setIsLineCalibrating, onVideoSize, onVideoDuration, onFrameTable, seekRequest, pauseAt,
   halt, onTruncateAfter, onDismissHalt, onDropPoint, onBridgePoint, onBridgeFinish,
   searchScale, onChangeSearchScale,
   timeRange, onChangeTimeRange,
@@ -206,12 +211,18 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
    * 手動で点を打つときはこの値を記録する。
    */
   const frameTimeRef = useRef(0);
+  /** 選ばれた動画ファイル。目次（コマの時刻の一覧）を読むのに使う */
+  const fileRef = useRef<File | null>(null);
   /** コマ送りの多重実行を防ぐ（連打でシークが交錯すると位置が飛ぶ） */
   const steppingRef = useRef(false);
   /** 全コマ処理の実行中フラグと進捗（0〜1）、中断の合図 */
   const [sweeping, setSweeping] = useState(false);
   const [sweepProgress, setSweepProgress] = useState(0);
   const sweepCancelRef = useRef(false);
+  /** 枠を置いた物体が、すべて画面の外へ出たか */
+  const allGoneRef = useRef(false);
+  const framed = objects.filter(o => o.active && o.roi);
+  allGoneRef.current = framed.length > 0 && framed.every(o => o.status === 'exited');
   /**
    * 区間を rVFC のコールバックから読むための ref。
    * あのコールバックは isPlaying が変わったときにしか作り直さないので、
@@ -313,6 +324,9 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
     if (!file || !videoRef.current) return;
 
     const url = URL.createObjectURL(file);
+    fileRef.current = file;
+    setFrameTable(videoRef.current, null);
+    onFrameTable?.(null);
     setVideoLoaded(false);
     videoRef.current.src = url;
     videoRef.current.load();
@@ -388,12 +402,17 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
     if (!v) return;
     let cancelled = false;
     (async () => {
+      // 先に動画の目次を読む。読めれば、以後のコマ送り・全コマ処理・fps は
+      // すべて目次の時刻を使う（読めない形式ではこれまでどおりシークで測る）
+      const table = fileRef.current ? await attachFrameTable(v, fileRef.current) : null;
+      if (cancelled) return;
+      onFrameTable?.(table);
       const fps = await measureFileFps(v);
       if (cancelled) return;
       if (fps && Math.abs(fps - fpsRef.current.value) > 0.05) {
         setFpsRef.current({ ...fpsRef.current, value: fps });
       }
-      frameTimeRef.current = v.currentTime;
+      frameTimeRef.current = shownFrameTime(v);
       setCurrentTime(v.currentTime);
       renderRef.current();
     })();
@@ -406,7 +425,7 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
       setCurrentTime(v.currentTime);
       // シークバーを直接動かされた場合もここを通る。
       // 覚えている「表示中フレームの時刻」を古いままにしない
-      frameTimeRef.current = v.currentTime;
+      frameTimeRef.current = shownFrameTime(v);
     }
     drawWhenReady();
   };
@@ -1205,6 +1224,9 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
+    // 移動の途中は映像がまだ無い。黒く塗らずに、前のコマの画を残しておく
+    // （全コマ処理やシークバーの操作で、画面が真っ黒に点滅していた）
+    if (video.seeking && video.readyState < 2) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -2128,8 +2150,8 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
    *   端末の速さに関係なく取りこぼしが原理的に起きない。
    *   そのぶん実時間はかかる（1 コマあたり数十 ms のシート待ち）。
    *
-   * 進む刻みは 1/fps に 1/4 コマ足した値を狙う。境界ぴったりを指定すると、
-   * 丸めの向きしだいで同じコマに留まることがある（stepFrames と同じ考え方）。
+   * コマの時刻は動画の目次から読むので、間隔が不ぞろいでも落とさない
+   * （sweepFrames を参照）。
    */
   const runSweep = useCallback(async () => {
     const v = videoRef.current;
@@ -2141,54 +2163,19 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
     setSweepProgress(0);
 
     try {
-      const fps = fpsSettings.value > 0 ? fpsSettings.value : 30;
-      const dt = 1 / fps;
-      const from = restartTime;
       const to = rangeEnd(timeRange, duration);
-      const span = Math.max(1e-6, Math.min(to, duration || to) - from);
-
-      let t = await seekToFrameTime(v, from);
-      frameTimeRef.current = t;
-      setCurrentTime(t);
-      processRef.current(v, t, frameCounterRef.current++);
-      renderRef.current();
-
-      // 狙う時刻（cursor）は、観測した時刻（t）とは別に持って必ず前へ進める。
-      //
-      // seekToFrameTime は、シークしても新しいコマが提示されなかった場合に
-      // 実フレーム時刻ではなく「要求した時刻」を返すことがある
-      // （requestVideoFrameCallback が発火しないときのフォールバック）。
-      // その値をそのまま次の起点にすると、狙いがコマ境界からずれて、
-      // やがて前のコマへ戻ってしまい途中で止まる（実測で 30 コマ目で停止した）。
-      let cursor = t;
-      let stall = 0;
-      let guard = 0;
-      while (!sweepCancelRef.current && guard < 20000) {
-        guard++;
-        cursor = Math.max(cursor, t) + dt;
-        if (cursor > to + dt) break;             // 区間の終点を越えた
-        // 境界ぴったりを狙うと丸めで同じコマに留まるので 1/4 コマ足す
-        // 猶予を長めに取る。ここは対話ではないので待てるし、
-        // 待ち切れないと記録される時刻が 1 コマ未満ずれる
-        let got = await seekToFrameTime(v, cursor + dt * 0.25, 600, 220);
-        if (!(got > t + dt * 0.2)) {
-          // 新しいコマが提示されなかった。もう半コマ押して一度だけ試す。
-          // ここで諦めるとそのコマを 1 枚落とすことになる
-          got = await seekToFrameTime(v, cursor + dt * 0.6, 600, 220);
-        }
-        if (got > t + dt * 0.2) {
-          t = got;
-          stall = 0;
-          if (t > to + 1e-9) break;
+      await sweepFrames(
+        v, restartTime, Math.min(to, duration || to), fpsSettings.value,
+        t => {
           frameTimeRef.current = t;
           setCurrentTime(t);
           processRef.current(v, t, frameCounterRef.current++);
           renderRef.current();
-          setSweepProgress(Math.min(1, (t - from) / span));
-        } else if (++stall >= 3) {
-          break;   // 3 回続けて新しいコマが出てこない＝本当に末尾
-        }
-      }
+        },
+        // 全部の物体が画面の外へ出たら、残りのコマは処理しても何も増えない
+        () => sweepCancelRef.current || allGoneRef.current,
+        setSweepProgress
+      );
     } catch (err) {
       console.error('[VideoCanvas] 全コマ処理でエラー:', err);
     } finally {

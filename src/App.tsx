@@ -10,6 +10,7 @@ import { ObjectTracker, MIN_ROI_SIZE, RECOMMENDED_ROI_SIZE, SLIDE_SHARPNESS } fr
 import { FrameSource } from './utils/frameSource';
 import { toReal } from './utils/calibration';
 import { medianDt } from './utils/butterworth';
+import { FrameTable, convertedMessage, shownFrameTime } from './utils/frameTable';
 import {
   placeManualPoint, undoManualPoint, isFrameComplete, ManualEdit,
   countManualPoints,
@@ -64,6 +65,11 @@ const HISTORY_FLUSH_MS = 200;
 // -------------------------------------------------
 // App コンポーネント
 // -------------------------------------------------
+
+/** 色で追えなかったときの文 */
+const NO_COLOR_MSG =
+  'この枠では、対象と周囲を色で分けられませんでした。模様での照合に切り替えて追跡します。'
+  + '枠を球より少し大きめに置き直すか、「中心の求め方」を「模様で照合」に戻してください。';
 
 export const App: React.FC = () => {
   // ---- OpenCV ----
@@ -137,6 +143,14 @@ export const App: React.FC = () => {
 
   // ---- 操作に対するフィードバック（枠が小さすぎる等） ----
   const [notice, setNotice] = useState<string | null>(null);
+
+  /** 動画の目次から読んだ、コマの時刻のようす。読めない形式なら null */
+  const [frameTable, setFrameTableInfo] = useState<FrameTable | null>(null);
+  const handleFrameTable = useCallback((t: FrameTable | null) => {
+    setFrameTableInfo(t);
+    const msg = convertedMessage(t);
+    setNotice(msg || null);
+  }, []);
 
   // ---- グラフ概形 ----
   // 軸の選択と非表示オブジェクトは App が持つ。DataPanel を畳んでも保たれる。
@@ -220,7 +234,7 @@ export const App: React.FC = () => {
     Object.values(trackersRef.current).forEach(t => t.cleanup());
     trackersRef.current = {};
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tracking.useColorKey]);
+  }, [tracking.useColorKey, tracking.centerMode]);
 
   // -------------------------------------------------
   // 記録データのフラッシュ
@@ -335,6 +349,9 @@ export const App: React.FC = () => {
               setNotice(`${objId} の追跡を開始できませんでした。枠を大きめに取り直してください。`);
               return;
             }
+            if (trackingRef.current.centerMode === 'color') {
+              keyMsg = tracker.usesColor() ? '' : NO_COLOR_MSG;
+            }
             // 重心補正後の中心を取り込む
             const probe = tracker.update(src);
             if (probe.state !== 'exited') center = probe.center;
@@ -357,7 +374,7 @@ export const App: React.FC = () => {
                 // 引いた瞬間の枠と時刻を初期位置として覚える。
                 // 「やり直し」はここへ戻す（roi は追跡中に上書きされるため）。
                 initialRoi: roi,
-                initialTime: videoEl ? videoEl.currentTime : null,
+                initialTime: videoEl ? shownFrameTime(videoEl) : null,
                 // 枠を引き直したら、中断点は捨てる。新しい枠で
                 // 最初から走らせるという意思表示なので、古い再開点を
                 // 残すと「引いた枠と走り出す位置が違う」状態になる。
@@ -516,7 +533,7 @@ export const App: React.FC = () => {
       ));
       // 枠を置いた時点で作られたトラッカーが既にいるので、そこへも渡す
       const t = trackersRef.current[objId];
-      if (t) t.setSeedVelocity(perFrame);
+      if (t) t.setSeedVelocity(perFrame, 1 / fps);
 
       // 1 コマの移動量が対象の大きさを超えていたら、追跡は成立しない。
       // 対象は自分の直径以上に流れて写り、照合の中心は対象の中心ではなくなる。
@@ -756,7 +773,7 @@ export const App: React.FC = () => {
           const t = new ObjectTracker(cvRef.current, obj.id, trackingRef.current);
           t.setColorKey(trackingRef.current.useColorKey ? obj.colorKey : null);
           if (t.init(src, cp.roi)) {
-            t.setSeedVelocity(perFrame);
+            t.setSeedVelocity(perFrame, 1 / fps);
             trackersRef.current[obj.id]?.cleanup();
             trackersRef.current[obj.id] = t;
           }
@@ -1189,11 +1206,14 @@ export const App: React.FC = () => {
               tracker.setColorKey(cfg.useColorKey ? obj.colorKey : null);
               if (!tracker.init(src, obj.roi)) return;
               // やり直しのあとはここで作り直されるので、初速ヒントを渡し直す
-              if (obj.seed) tracker.setSeedVelocity(obj.seed.perFrame);
+              if (obj.seed) {
+                tracker.setSeedVelocity(obj.seed.perFrame, 1 / Math.max(1, fpsSettings.value));
+              }
+              if (cfg.centerMode === 'color' && !tracker.usesColor()) setNotice(NO_COLOR_MSG);
               trackersRef.current[obj.id] = tracker;
             }
 
-            const res = tracker.update(src);
+            const res = tracker.update(src, timestamp);
 
             if (res.state === 'exited') {
               updates.push({ id: obj.id, status: 'exited' });
@@ -1244,7 +1264,10 @@ export const App: React.FC = () => {
               const step = Math.hypot(
                 res.center.x - prevP.xPx, res.center.y - prevP.yPx
               );
-              const base = recentStep(currentHistory, obj.id, 8);
+              // コマが抜けた所は 1 コマで倍進む。間隔に合わせた移動量と比べる
+              const base = recentStep(
+                currentHistory, obj.id, 8, timestamp - prevFrame!.timestamp
+              );
               const jumped = base > 0.5 && step > Math.max(base * 3, base + 8);
               if (res.atEdge || jumped) {
                 suspects.push({ id: obj.id, step, base, atEdge: res.atEdge });
@@ -1365,7 +1388,7 @@ export const App: React.FC = () => {
         console.error('[App] フレーム処理エラー:', err);
       }
     },
-    [cvReady, getFrameSource, flushHistory, frameTolerance]
+    [cvReady, getFrameSource, flushHistory, frameTolerance, fpsSettings.value]
   );
 
   // -------------------------------------------------
@@ -1408,6 +1431,7 @@ export const App: React.FC = () => {
             onSelectObjId={setSelectedObjId}
             onUpdateRoi={handleUpdateRoi}
             onVideoDuration={setVideoDuration}
+            onFrameTable={handleFrameTable}
             onManualCorrect={handleManualCorrect}
             onManualPlace={handleManualPlace}
             onManualUndo={handleManualUndo}
@@ -1462,6 +1486,7 @@ export const App: React.FC = () => {
             videoWidth={videoSize.width}
             videoHeight={videoSize.height}
             videoDuration={videoDuration}
+            frameTable={frameTable}
           />
           <DataPanel
             objects={objects}

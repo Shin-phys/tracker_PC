@@ -21,6 +21,10 @@
 // 精度は落ちるが、少なくとも要求時刻をそのまま信じるよりは実態に近い。
 // ============================================================
 
+import {
+  frameIndexAt, getFrameTable, nearestFrameIndex, readFrameTable, setFrameTable, FrameTable,
+} from './frameTable';
+
 /** このブラウザが requestVideoFrameCallback を持っているか */
 export const hasRvfc = (): boolean =>
   typeof HTMLVideoElement !== 'undefined' &&
@@ -65,6 +69,8 @@ export function seekToFrameTime(
   timeoutMs = 600,
   graceMs = GRACE_MS
 ): Promise<number> {
+  const table = getFrameTable(video);
+  if (table) return seekByTable(video, table, frameIndexAt(table.times, target));
   const v = video as RvfcVideo;
 
   return new Promise<number>((resolve) => {
@@ -146,6 +152,11 @@ export function stepFrames(
   fps: number,
   n: number
 ): Promise<number> {
+  const table = getFrameTable(video);
+  if (table) {
+    const i = frameIndexAt(table.times, video.currentTime) + n;
+    return seekByTable(video, table, Math.max(0, Math.min(table.times.length - 1, i)));
+  }
   const dt = 1 / (fps > 0 ? fps : 30);
   // 半コマ分ずらして狙う。境界ぴったりを指定すると、
   // 丸めの向きしだいで同じコマに留まることがある
@@ -175,6 +186,8 @@ export async function measureFileFps(
   video: HTMLVideoElement,
   samples = 3
 ): Promise<number | null> {
+  const table = getFrameTable(video);
+  if (table) return table.usualFps;
   const v = video as RvfcVideo;
   const duration = isFinite(v.duration) ? v.duration : 0;
   if (!(duration > 0)) return null;
@@ -298,4 +311,169 @@ export async function probeFileFps(
   if (!(median > 0)) return null;
   const fps = Math.round((1 / median) * 1000) / 1000;
   return fps > 1 && fps < 1000 ? fps : null;
+}
+
+// ============================================================
+// 動画の目次（frameTable）を使う方式
+// ============================================================
+
+/** 表示コマの通知が、続けて何回来なかったか。来ない端末で毎回待たないため */
+const missed = new WeakMap<HTMLVideoElement, number>();
+
+const nextPaint = (): Promise<void> => new Promise(r => {
+  // 画面が裏に回っていると rAF は止まるので、時間でも進める
+  const t = window.setTimeout(r, 50);
+  requestAnimationFrame(() => { window.clearTimeout(t); r(); });
+});
+
+/**
+ * i 番目のコマへ移動し、表示されたコマの時刻を返す。
+ *
+ * コマの表示区間のまん中を狙うので、丸めで隣のコマへ落ちることがない。
+ * 通知が来れば実際に出たコマを確かめ、違っていれば一度だけやり直す。
+ * 通知が来ない端末（iPhone で実際にあった）でも、狙ったコマの時刻は
+ * 目次から分かっているので、要求時刻をそのまま記録することはない。
+ */
+async function seekByTable(
+  video: HTMLVideoElement, table: FrameTable, i: number
+): Promise<number> {
+  const { times, usualDt } = table;
+  const span = i + 1 < times.length ? times[i + 1] - times[i] : usualDt;
+  for (const part of [0.5, 0.75]) {
+    const shown = await seekOnce(video, times[i] + span * part);
+    if (shown === null) return times[i];
+    if (nearestFrameIndex(times, shown) === i) return times[i];
+    if (part === 0.75) return times[nearestFrameIndex(times, shown)];
+  }
+  return times[i];
+}
+
+/** 指定時刻へ移動する。表示コマの通知が来ればその時刻、来なければ null */
+function seekOnce(video: HTMLVideoElement, target: number): Promise<number | null> {
+  const v = video as RvfcVideo;
+  return new Promise(resolve => {
+    if (!v.paused) v.pause();
+    const end = isFinite(v.duration) && v.duration > 0 ? v.duration - 1e-4 : target;
+    const t = Math.max(0, Math.min(end, target));
+    let settled = false;
+    let handle: number | null = null;
+    let timer: number | null = null;
+    const finish = (shown: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      if (handle !== null && v.cancelVideoFrameCallback) {
+        try { v.cancelVideoFrameCallback(handle); } catch { /* noop */ }
+      }
+      v.removeEventListener('seeked', onSeeked);
+      missed.set(video, shown === null ? (missed.get(video) ?? 0) + 1 : 0);
+      resolve(shown);
+    };
+    async function onSeeked() {
+      await nextPaint();
+      if (settled) return;
+      const waitMs = hasRvfc() && (missed.get(video) ?? 0) < 2 ? 250 : 0;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => finish(null), waitMs);
+    }
+    if (Math.abs(v.currentTime - t) < 1e-6 && !v.seeking) { resolve(null); return; }
+    if (v.requestVideoFrameCallback) {
+      handle = v.requestVideoFrameCallback((_now, meta) => {
+        finish(typeof meta?.mediaTime === 'number' ? meta.mediaTime : null);
+      });
+    }
+    v.addEventListener('seeked', onSeeked);
+    timer = window.setTimeout(() => finish(null), 4000);
+    v.currentTime = t;
+  });
+}
+
+/**
+ * 動画の目次を読んで video に結び付ける。読み込み直後に一度だけ呼ぶ。
+ *
+ * ブラウザの時刻と目次の時刻がずれるファイルでは、目次を使うとかえって
+ * 間違うので、離れた 2 か所で突き合わせ、両方で食い違ったら使わない。
+ */
+export async function attachFrameTable(
+  video: HTMLVideoElement, file: Blob
+): Promise<FrameTable | null> {
+  setFrameTable(video, null);
+  missed.delete(video);
+  const table = await readFrameTable(file);
+  if (!table) return null;
+  const { times, usualDt } = table;
+  let wrong = 0;
+  for (const p of [0.6, 0.3]) {
+    const i = Math.floor((times.length - 1) * p);
+    const shown = await seekOnce(video, times[i] + usualDt / 2);
+    if (shown !== null && Math.abs(shown - times[i]) > usualDt / 2) wrong++;
+  }
+  if (wrong === 2) {
+    console.warn('[videoFrame] 目次とブラウザの時刻が合わないため、目次を使いません');
+    return table.converted === 'no' ? null : table;   // 警告には使う
+  }
+  setFrameTable(video, table);
+  await seekOnce(video, 0);
+  return table;
+}
+
+/**
+ * from から to までのコマを、1 コマも落とさず順に処理する。
+ *
+ * @param onFrame コマが表示されるたびに呼ばれる。時刻はコマの記録値
+ * @param stop true を返したら中断する
+ * @param onProgress 0〜1
+ */
+export async function sweepFrames(
+  video: HTMLVideoElement, from: number, to: number, fps: number,
+  onFrame: (time: number) => void, stop: () => boolean, onProgress: (p: number) => void
+): Promise<void> {
+  const span = Math.max(1e-6, to - from);
+  const table = getFrameTable(video);
+  if (table) {
+    const { times } = table;
+    for (let i = frameIndexAt(times, from); i < times.length && times[i] <= to + 1e-6; i++) {
+      if (stop()) return;
+      onFrame(await seekByTable(video, table, i));
+      onProgress(Math.min(1, (times[i] - from) / span));
+    }
+    return;
+  }
+
+  // ---- 目次が読めない形式（WebM など）。1/fps ずつ進む ----
+  //
+  // 狙う時刻（cursor）は、観測した時刻（t）とは別に持って必ず前へ進める。
+  //
+  // seekToFrameTime は、シークしても新しいコマが提示されなかった場合に
+  // 実フレーム時刻ではなく「要求した時刻」を返すことがある
+  // （requestVideoFrameCallback が発火しないときのフォールバック）。
+  // その値をそのまま次の起点にすると、狙いがコマ境界からずれて、
+  // やがて前のコマへ戻ってしまい途中で止まる（実測で 30 コマ目で停止した）。
+  const dt = 1 / (fps > 0 ? fps : 30);
+  let t = await seekToFrameTime(video, from);
+  onFrame(t);
+  let cursor = t;
+  let stall = 0;
+  for (let guard = 0; guard < 20000 && !stop(); guard++) {
+    cursor = Math.max(cursor, t) + dt;
+    if (cursor > to + dt) break;             // 区間の終点を越えた
+    // 境界ぴったりを狙うと丸めで同じコマに留まるので 1/4 コマ足す。
+    // 猶予を長めに取る。ここは対話ではないので待てるし、
+    // 待ち切れないと記録される時刻が 1 コマ未満ずれる
+    let got = await seekToFrameTime(video, cursor + dt * 0.25, 600, 220);
+    if (!(got > t + dt * 0.2)) {
+      // 新しいコマが提示されなかった。もう半コマ押して一度だけ試す。
+      // ここで諦めるとそのコマを 1 枚落とすことになる
+      got = await seekToFrameTime(video, cursor + dt * 0.6, 600, 220);
+    }
+    if (got > t + dt * 0.2) {
+      t = got;
+      stall = 0;
+      if (t > to + 1e-9) break;
+      onFrame(t);
+      onProgress(Math.min(1, (t - from) / span));
+    } else if (++stall >= 3) {
+      break;   // 3 回続けて新しいコマが出てこない＝本当に末尾
+    }
+  }
 }

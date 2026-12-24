@@ -28,6 +28,7 @@ import { describeKey } from '../utils/colorKey';
 import {
   CAPTURE_FPS_PRESETS, describeTimeScale, isTimeScaled, durationCheck,
 } from '../utils/timeScale';
+import { FrameTable, convertedMessage, unevenMessage } from '../utils/frameTable';
 import {
   Layers, Plus, Trash2, RefreshCw, Ruler,
   AlertTriangle, CheckCircle, Timer, Crosshair, LogOut, Settings2, RotateCcw,
@@ -50,6 +51,8 @@ interface ControlPanelProps {
   onUpdateFpsSettings: (fps: FpsSettings) => void;
   /** 動画の長さ [s] */
   videoDuration?: number;
+  /** 動画の目次から読んだ、コマの時刻のようす */
+  frameTable?: FrameTable | null;
   isLineCalibrating: boolean;
   setIsLineCalibrating: (v: boolean) => void;
   videoWidth: number;
@@ -98,6 +101,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   fpsSettings,
   onUpdateFpsSettings,
   videoDuration = 0,
+  frameTable = null,
   isLineCalibrating,
   setIsLineCalibrating,
   videoWidth,
@@ -725,10 +729,26 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               </span>
             </div>
             <div style={{ marginTop: 4, color: 'var(--text-muted)', fontSize: '0.72rem', lineHeight: 1.6 }}>
-              動画を開いたときに、コマ送りして実フレーム間隔を測っています。
-              QuickTime の「エンコード FPS」と一致するはずです。
+              {frameTable
+                ? '動画の目次に書かれた、ふだんのコマ間隔から出しています。'
+                : '動画を開いたときに、コマ送りして実フレーム間隔を測っています。QuickTime の「エンコード FPS」と一致するはずです。'}
             </div>
+            {unevenMessage(frameTable) && (
+              <div style={{ marginTop: 6, color: 'var(--text-secondary)', fontSize: '0.74rem', lineHeight: 1.6 }}>
+                {unevenMessage(frameTable)}
+              </div>
+            )}
           </div>
+
+          {convertedMessage(frameTable) && (
+            <div role="alert" style={{
+              fontSize: '0.78rem', lineHeight: 1.6, color: '#fca5a5',
+              background: 'rgba(239,68,68,0.12)', border: '1.5px solid rgba(239,68,68,0.45)',
+              padding: '8px 10px', borderRadius: '6px',
+            }}>
+              {convertedMessage(frameTable)}
+            </div>
+          )}
 
           {/* ---- 撮影fps（実時間の基準） ---- */}
           <div>
@@ -803,10 +823,36 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             })()}
 
             <div style={{ marginTop: 4, color: 'var(--text-muted)', fontSize: '0.72rem' }}>
-              240fps で撮って 30fps で書き出したスロー動画なら「撮影fps = 240」。
+              iPhone のスロー撮影の原本は、時刻が実時間のまま記録されているので「通常」のままで使えます。
+              全コマを残したまま 30fps で書き出した動画なら「撮影fps = 240」のように指定してください。
               グラフと CSV の時刻・速度がこの倍率で実時間に直されます。
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* ========================================
+          中心の求め方
+          ======================================== */}
+      <div className="glass-panel" style={{ padding: '16px' }}>
+        <div className="section-title" style={{ marginBottom: '10px' }}>
+          <Crosshair size={17} color="var(--accent-primary)" />
+          中心の求め方
+        </div>
+        <div style={{ display: 'flex', gap: '6px' }}>
+          {([['template', '模様で照合'], ['color', '色で追う']] as const).map(([id, label]) => (
+            <button key={id}
+              className={`btn btn-sm ${tracking.centerMode === id ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => onUpdateTracking({ ...tracking, centerMode: id })}
+              style={{ flex: 1, justifyContent: 'center' }}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '8px', lineHeight: 1.6 }}>
+          {tracking.centerMode === 'color'
+            ? '枠の中の色のかたまりを探し、その重心を中心にします。赤い球など、背景と色がはっきり違う対象に向きます。枠は対象より少し大きく置いてください。'
+            : '枠を置いたコマの模様と照合します。白シールなど、色味の無い目印に向きます。色のはっきりした球なら「色で追う」のほうが、位置がずれにくくなります。'}
         </div>
       </div>
 

@@ -187,6 +187,16 @@ export interface SecondDiffStat {
   n: number;
 }
 
+/**
+ * i 番目の点での 2 階差分。前後の間隔が違っていても正しい加速度になる。
+ * 等間隔なら (y[i+k] − 2 y[i] + y[i−k]) / (k dt)² と同じ値。
+ */
+const secondDiffAt = (t: number[], y: number[], i: number, k: number): number => {
+  const before = (y[i] - y[i - k]) / (t[i] - t[i - k]);
+  const after = (y[i + k] - y[i]) / (t[i + k] - t[i]);
+  return (2 * (after - before)) / (t[i + k] - t[i - k]);
+};
+
 export function secondDiffStats(
   t: number[], y: number[], ks: number[] = [1, 2, 4, 8]
 ): SecondDiffStat[] {
@@ -203,8 +213,7 @@ export function secondDiffStats(
   ks.forEach(k => {
     const vals: number[] = [];
     for (let i = k; i < n - k; i++) {
-      const h = k * dt0;
-      vals.push((y[i + k] - 2 * y[i] + y[i - k]) / (h * h));
+      vals.push(secondDiffAt(t, y, i, k));
     }
     if (vals.length < 2) return;
     const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
@@ -370,10 +379,7 @@ export function secondDiffSeries(
   steps.sort((a, b) => a - b);
   const dt0 = steps[Math.floor(steps.length / 2)];
   if (!(dt0 > 0)) return out;
-  const h = k * dt0;
-  for (let i = k; i < n - k; i++) {
-    out.push({ t: t[i], a: (y[i + k] - 2 * y[i] + y[i - k]) / (h * h) });
-  }
+  for (let i = k; i < n - k; i++) out.push({ t: t[i], a: secondDiffAt(t, y, i, k) });
   return out;
 }
 

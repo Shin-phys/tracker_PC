@@ -70,9 +70,11 @@ const median = (a: number[]): number => {
  * 平均ではなく中央値なのは、暴れた 1 コマ自身に基準を引きずられないため。
  *
  * @param n さかのぼるコマ数
+ * @param dt 判定するコマの間隔 [s]。渡すと「その時間に進むはずの量」に直す。
+ *   コマが抜けて間隔が倍になった所を、暴れと取り違えないため
  */
 export function recentStep(
-  data: FrameData[], objId: string, n = 8
+  data: FrameData[], objId: string, n = 8, dt = 0
 ): number {
   const pts: { t: number; p: Point }[] = [];
   for (let i = data.length - 1; i >= 0 && pts.length <= n + 1; i--) {
@@ -82,7 +84,9 @@ export function recentStep(
   if (pts.length < 3) return 0;
   const steps: number[] = [];
   for (let i = 1; i < pts.length; i++) {
-    steps.push(Math.hypot(pts[i].p.x - pts[i - 1].p.x, pts[i].p.y - pts[i - 1].p.y));
+    const d = Math.hypot(pts[i].p.x - pts[i - 1].p.x, pts[i].p.y - pts[i - 1].p.y);
+    const w = pts[i].t - pts[i - 1].t;
+    steps.push(dt > 0 && w > 0 ? (d / w) * dt : d);
   }
   return median(steps);
 }
