@@ -42,7 +42,7 @@ import {
   recommendManualStep, MANUAL_INTERVAL_WARN,
 } from '../utils/manualTrack';
 import { timeScale } from '../utils/timeScale';
-import { drawCrosshair, drawCalibPoint } from '../utils/overlay';
+import { drawCrosshair, drawCalibPoint, drawScaleTicks } from '../utils/overlay';
 import { checkTrack } from '../utils/frameCheck';
 import { pointsBefore, TrailPoint } from '../utils/trailEdit';
 import { originOf, sizeOf } from '../utils/restart';
@@ -126,7 +126,7 @@ interface VideoCanvasProps {
   /** 動画の長さ [s]。時間軸の確認表示に使う */
   onVideoDuration?: (d: number) => void;
   /** 動画の目次を読み終えたら知らせる（読めない形式・読み込み中は null） */
-  onFrameTable?: (t: FrameTable | null) => void;
+  onFrameTable?: (t: FrameTable | null, done?: boolean) => void;
   /** グラフのクリックから届くシーク指示。n は連番（同じ時刻の再指示を拾うため） */
   seekRequest?: { t: number; n: number } | null;
   /** 解析区間（始点・終点、ファイル上の時刻 [s]） */
@@ -406,7 +406,7 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
       // すべて目次の時刻を使う（読めない形式ではこれまでどおりシークで測る）
       const table = fileRef.current ? await attachFrameTable(v, fileRef.current) : null;
       if (cancelled) return;
-      onFrameTable?.(table);
+      onFrameTable?.(table, true);
       const fps = await measureFileFps(v);
       if (cancelled) return;
       if (fps && Math.abs(fps - fpsRef.current.value) > 0.05) {
@@ -1579,6 +1579,11 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
           || (!live && calibFocus === i);
         drawCalibPoint(ctx, p.x, p.y, i === 0 ? '#f59e0b' : '#10b981', k, focused);
       });
+      // 入力した長さから計算した目盛り。ものさしと並べて確かめるためのもの
+      if (!live && !isPlaying) {
+        const shown = ctx.canvas.getBoundingClientRect().width;
+        drawScaleTicks(ctx, p1, p2, calibration.realSizeValue, shown > 0 ? ctx.canvas.width / shown : k);
+      }
 
       // 数値は、製図の寸法線と同じように線から垂直へ逃がす。
       // 基準が短いとき、線の真上に置くと狙っている対象を数値で隠してしまう。
@@ -1597,7 +1602,9 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
         ctx.lineWidth = 1 * k;
         ctx.stroke();
 
-        const label = `${dist.toFixed(1)} px = ${calibration.realSizeValue} ${calibration.unit}`;
+        const label = calibration.realSizeValue > 0
+          ? `${dist.toFixed(1)} px = ${calibration.realSizeValue} ${calibration.unit}`
+          : `${dist.toFixed(1)}px（長さが未入力）`;
         ctx.font = `bold ${12 * k}px JetBrains Mono, monospace`;
         const tw = ctx.measureText(label).width;
         ctx.fillStyle = 'rgba(0,0,0,0.8)';

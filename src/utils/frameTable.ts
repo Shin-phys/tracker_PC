@@ -39,16 +39,28 @@ interface Box { type: string; start: number; end: number }
 const text = (v: DataView, p: number): string =>
   String.fromCharCode(v.getUint8(p), v.getUint8(p + 1), v.getUint8(p + 2), v.getUint8(p + 3));
 
+/** 一部分を読む。arrayBuffer が失敗するブラウザがあるので、だめなら FileReader で読む */
+const readPart = (file: Blob, from: number, to: number): Promise<ArrayBuffer> => {
+  const part = file.slice(from, to);
+  const byReader = () => new Promise<ArrayBuffer>((ok, ng) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result as ArrayBuffer);
+    r.onerror = () => ng(r.error);
+    r.readAsArrayBuffer(part);
+  });
+  return part.arrayBuffer ? part.arrayBuffer().catch(byReader) : byReader();
+};
+
 async function readMoov(file: Blob): Promise<DataView | null> {
   let pos = 0;
   while (pos + 8 <= file.size) {
-    const head = new DataView(await file.slice(pos, pos + 16).arrayBuffer());
+    const head = new DataView(await readPart(file, pos, pos + 16));
     let size = head.getUint32(0);
     const type = text(head, 4);
     if (size === 1 && head.byteLength >= 16) size = Number(head.getBigUint64(8));
     if (size === 0) size = file.size - pos;
     if (size < 8) return null;
-    if (type === 'moov') return new DataView(await file.slice(pos, pos + size).arrayBuffer());
+    if (type === 'moov') return new DataView(await readPart(file, pos, pos + size));
     pos += size;
   }
   return null;
@@ -295,3 +307,12 @@ export const unevenMessage = (table: Pick<FrameTable, 'jumps' | 'averageFps'> | 
       + `間隔が空いた所 ${table.jumps} か所）。時刻は各コマに記録された値を使うので、`
       + 'そのまま解析できます。'
     : '';
+
+/** 目次が読めなかったときに出す文。黙って粗い記録になるのを防ぐ */
+export const TABLE_MISSING_MESSAGE =
+  'この動画から、各コマの時刻を読み取れませんでした。「全コマ」でもコマが飛び、'
+  + '点が少なくなることがあります。ページを再読み込みして、動画を開き直してください。';
+
+/** 時刻が読めていることを示す文 */
+export const tableReadMessage = (table: FrameTable): string =>
+  `全 ${table.times.length} コマの時刻を読み取りました（平均 ${table.averageFps.toFixed(1)} fps）`;

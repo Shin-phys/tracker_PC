@@ -340,7 +340,9 @@ async function seekByTable(
   const { times, usualDt } = table;
   const span = i + 1 < times.length ? times[i + 1] - times[i] : usualDt;
   for (const part of [0.5, 0.75]) {
-    const shown = await seekOnce(video, times[i] + span * part);
+    const shown = await seekOnce(
+      video, times[i] + span * part, m => nearestFrameIndex(times, m) === i
+    );
     if (shown === null) return times[i];
     if (nearestFrameIndex(times, shown) === i) return times[i];
     if (part === 0.75) return times[nearestFrameIndex(times, shown)];
@@ -348,9 +350,23 @@ async function seekByTable(
   return times[i];
 }
 
-/** 指定時刻へ移動する。表示コマの通知が来ればその時刻、来なければ null */
-function seekOnce(video: HTMLVideoElement, target: number): Promise<number | null> {
+/** 最後に届いた表示コマの通知。遅れて届いた古い通知を見分けるため */
+const lastShown = new WeakMap<HTMLVideoElement, number>();
+
+/**
+ * 指定時刻へ移動する。表示コマの通知が来ればその時刻、来なければ null。
+ *
+ * 通知は、移動の前に出ていたコマのぶんが遅れて届くことがある。最初の 1 通を
+ * 信じると別のコマの時刻を記録してしまうので、want に合うものが来るまで待つ。
+ * 猶予が切れたときに手元にあるのが移動前と同じコマの通知だけなら、
+ * 古い通知とみなして null を返す（seeked が済んでいるので、絵は新しい）。
+ */
+function seekOnce(
+  video: HTMLVideoElement, target: number, want: (mediaTime: number) => boolean
+): Promise<number | null> {
   const v = video as RvfcVideo;
+  const before = lastShown.get(video) ?? 0;
+  let other: number | null = null;
   return new Promise(resolve => {
     if (!v.paused) v.pause();
     const end = isFinite(v.duration) && v.duration > 0 ? v.duration - 1e-4 : target;
@@ -366,7 +382,7 @@ function seekOnce(video: HTMLVideoElement, target: number): Promise<number | nul
         try { v.cancelVideoFrameCallback(handle); } catch { /* noop */ }
       }
       v.removeEventListener('seeked', onSeeked);
-      missed.set(video, shown === null ? (missed.get(video) ?? 0) + 1 : 0);
+      missed.set(video, shown === null && other === null ? (missed.get(video) ?? 0) + 1 : 0);
       resolve(shown);
     };
     async function onSeeked() {
@@ -374,16 +390,25 @@ function seekOnce(video: HTMLVideoElement, target: number): Promise<number | nul
       if (settled) return;
       const waitMs = hasRvfc() && (missed.get(video) ?? 0) < 2 ? 250 : 0;
       if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => finish(null), waitMs);
+      timer = window.setTimeout(giveUp, waitMs);
     }
-    if (Math.abs(v.currentTime - t) < 1e-6 && !v.seeking) { resolve(null); return; }
-    if (v.requestVideoFrameCallback) {
-      handle = v.requestVideoFrameCallback((_now, meta) => {
-        finish(typeof meta?.mediaTime === 'number' ? meta.mediaTime : null);
+    const giveUp = () =>
+      finish(other !== null && Math.abs(other - before) > 1e-4 ? other : null);
+    const listen = () => {
+      handle = v.requestVideoFrameCallback!((_now, meta) => {
+        const m = meta?.mediaTime;
+        if (typeof m === 'number') {
+          lastShown.set(video, m);
+          if (want(m)) { finish(m); return; }
+          other = m;
+        }
+        if (!settled) listen();
       });
-    }
+    };
+    if (Math.abs(v.currentTime - t) < 1e-6 && !v.seeking) { resolve(null); return; }
+    if (hasRvfc()) listen();
     v.addEventListener('seeked', onSeeked);
-    timer = window.setTimeout(() => finish(null), 4000);
+    timer = window.setTimeout(giveUp, 4000);
     v.currentTime = t;
   });
 }
@@ -391,29 +416,43 @@ function seekOnce(video: HTMLVideoElement, target: number): Promise<number | nul
 /**
  * 動画の目次を読んで video に結び付ける。読み込み直後に一度だけ呼ぶ。
  *
- * ブラウザの時刻と目次の時刻がずれるファイルでは、目次を使うとかえって
- * 間違うので、離れた 2 か所で突き合わせ、両方で食い違ったら使わない。
+ * 離れた 2 か所で、ブラウザの時刻と突き合わせる。両方が同じだけずれていたら、
+ * 時刻の原点が違うファイルなので、そのぶん目次をずらす。
+ *
+ * ばらばらに食い違ったときは目次のほうを信じる。以前はここで目次を捨てていたが、
+ * 読み込み直後の iPhone では古いコマの通知が遅れて届き、正しい目次まで
+ * 捨てていた。すると 1/30 秒ずつ進む予備の方式に落ち、240fps の動画から
+ * 9 コマに 1 点しか取れなくなる。
  */
 export async function attachFrameTable(
   video: HTMLVideoElement, file: Blob
 ): Promise<FrameTable | null> {
   setFrameTable(video, null);
   missed.delete(video);
-  const table = await readFrameTable(file);
+  lastShown.delete(video);
+  let table = await readFrameTable(file);
+  if (!table) {
+    // 書き出した直後のファイルなど、一度目だけ読めないことがある
+    await new Promise(r => window.setTimeout(r, 600));
+    table = await readFrameTable(file);
+  }
   if (!table) return null;
   const { times, usualDt } = table;
-  let wrong = 0;
+  const offs: number[] = [];
   for (const p of [0.6, 0.3]) {
     const i = Math.floor((times.length - 1) * p);
-    const shown = await seekOnce(video, times[i] + usualDt / 2);
-    if (shown !== null && Math.abs(shown - times[i]) > usualDt / 2) wrong++;
+    const shown = await seekOnce(
+      video, times[i] + usualDt / 2, m => Math.abs(m - times[i]) <= usualDt / 2
+    );
+    if (shown !== null) offs.push(shown - times[i]);
   }
-  if (wrong === 2) {
-    console.warn('[videoFrame] 目次とブラウザの時刻が合わないため、目次を使いません');
-    return table.converted === 'no' ? null : table;   // 警告には使う
+  const off = offs[0];
+  if (offs.length === 2 && Math.abs(off) > usualDt / 2 && Math.abs(off) < 0.5
+    && Math.abs(offs[1] - off) < usualDt / 2) {
+    table = { ...table, times: times.map(t => t + off) };
   }
   setFrameTable(video, table);
-  await seekOnce(video, 0);
+  await seekOnce(video, 0, () => true);
   return table;
 }
 

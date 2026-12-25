@@ -10,7 +10,7 @@ import { ObjectTracker, MIN_ROI_SIZE, RECOMMENDED_ROI_SIZE, SLIDE_SHARPNESS } fr
 import { FrameSource } from './utils/frameSource';
 import { toReal } from './utils/calibration';
 import { medianDt } from './utils/butterworth';
-import { FrameTable, convertedMessage, shownFrameTime } from './utils/frameTable';
+import { FrameTable, TABLE_MISSING_MESSAGE, convertedMessage, shownFrameTime } from './utils/frameTable';
 import {
   placeManualPoint, undoManualPoint, isFrameComplete, ManualEdit,
   countManualPoints,
@@ -86,7 +86,7 @@ export const App: React.FC = () => {
   const [calibration, setCalibration] = useState<ScaleCalibration>({
     mode: 'plane',
     targetObjId: 'Obj1',
-    realSizeValue: 10,
+    realSizeValue: 0,        // 未入力。既定値を入れておくと、直し忘れたまま縮尺が決まってしまう
     unit: 'cm',
     linePoints: [],
     pxPerUnit: 0,
@@ -147,10 +147,12 @@ export const App: React.FC = () => {
 
   /** 動画の目次から読んだ、コマの時刻のようす。読めない形式なら null */
   const [frameTable, setFrameTableInfo] = useState<FrameTable | null>(null);
-  const handleFrameTable = useCallback((t: FrameTable | null) => {
+  /** 読み終えたのに時刻が取れなかった（読み込み中と区別する） */
+  const [tableMissing, setTableMissing] = useState(false);
+  const handleFrameTable = useCallback((t: FrameTable | null, done = false) => {
     setFrameTableInfo(t);
-    const msg = convertedMessage(t);
-    setNotice(msg || null);
+    setTableMissing(done && !t);
+    setNotice(convertedMessage(t) || (done && !t ? TABLE_MISSING_MESSAGE : null));
   }, []);
 
   // ---- グラフ概形 ----
@@ -1488,6 +1490,7 @@ export const App: React.FC = () => {
             videoHeight={videoSize.height}
             videoDuration={videoDuration}
             frameTable={frameTable}
+                tableMissing={tableMissing}
           />
           <DataPanel
             objects={objects}

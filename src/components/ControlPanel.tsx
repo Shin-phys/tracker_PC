@@ -28,7 +28,9 @@ import { describeKey } from '../utils/colorKey';
 import {
   CAPTURE_FPS_PRESETS, describeTimeScale, isTimeScaled, durationCheck,
 } from '../utils/timeScale';
-import { FrameTable, convertedMessage, unevenMessage } from '../utils/frameTable';
+import {
+  FrameTable, TABLE_MISSING_MESSAGE, convertedMessage, tableReadMessage, unevenMessage,
+} from '../utils/frameTable';
 import {
   Layers, Plus, Trash2, RefreshCw, Ruler,
   AlertTriangle, CheckCircle, Timer, Crosshair, LogOut, Settings2, RotateCcw,
@@ -53,6 +55,7 @@ interface ControlPanelProps {
   videoDuration?: number;
   /** 動画の目次から読んだ、コマの時刻のようす */
   frameTable?: FrameTable | null;
+  tableMissing?: boolean;
   isLineCalibrating: boolean;
   setIsLineCalibrating: (v: boolean) => void;
   videoWidth: number;
@@ -102,6 +105,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onUpdateFpsSettings,
   videoDuration = 0,
   frameTable = null,
+  tableMissing = false,
   isLineCalibrating,
   setIsLineCalibrating,
   videoWidth,
@@ -509,7 +513,8 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                   inputMode="decimal"
                   step="any"
                   min="0"
-                  value={calibration.realSizeValue}
+                  value={calibration.realSizeValue || ''}
+                  placeholder="例: 30"
                   onFocus={e => e.currentTarget.select()}
                   onChange={e => {
                     const v = parseFloat(e.target.value);
@@ -579,7 +584,8 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
                 <input
                   type="number" inputMode="decimal" step="any" min="0"
-                  value={calibration.realSizeValue}
+                  value={calibration.realSizeValue || ''}
+                  placeholder="例: 30"
                   onFocus={e => e.currentTarget.select()}
                   onChange={e => {
                     const v = parseFloat(e.target.value);
@@ -733,20 +739,20 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                 ? '動画の目次に書かれた、ふだんのコマ間隔から出しています。'
                 : '動画を開いたときに、コマ送りして実フレーム間隔を測っています。QuickTime の「エンコード FPS」と一致するはずです。'}
             </div>
-            {unevenMessage(frameTable) && (
+            {frameTable && (
               <div style={{ marginTop: 6, color: 'var(--text-secondary)', fontSize: '0.74rem', lineHeight: 1.6 }}>
-                {unevenMessage(frameTable)}
+                {unevenMessage(frameTable) || tableReadMessage(frameTable)}
               </div>
             )}
           </div>
 
-          {convertedMessage(frameTable) && (
+          {(tableMissing || convertedMessage(frameTable)) && (
             <div role="alert" style={{
               fontSize: '0.78rem', lineHeight: 1.6, color: '#fca5a5',
               background: 'rgba(239,68,68,0.12)', border: '1.5px solid rgba(239,68,68,0.45)',
               padding: '8px 10px', borderRadius: '6px',
             }}>
-              {convertedMessage(frameTable)}
+              {tableMissing ? TABLE_MISSING_MESSAGE : convertedMessage(frameTable)}
             </div>
           )}
 
