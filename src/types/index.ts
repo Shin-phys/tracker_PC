@@ -302,8 +302,8 @@ export interface TrackingSettings {
   centroidLevel: number;
   /**
    * 中心の求め方。
-   *   template … 枠の模様と照合する（白シールなど、これまでの方式）
-   *   color    … 対象の色のかたまりの重心（赤い球など、色のはっきりした対象）
+   *   color    … 対象の色のかたまりの重心（赤い球など、色のはっきりした対象）。既定
+   *   template … 枠の模様と照合する（白シールなど、色味の無い目印）
    */
   centerMode: 'template' | 'color';
   /** ロスト判定のマッチングスコア閾値 (0-1) */
@@ -387,7 +387,7 @@ export const UNIT_TO_M: Record<LengthUnit, number> = {
 /** 追跡設定の既定値 */
 export const DEFAULT_TRACKING: TrackingSettings = {
   subpixel: true,
-  centerMode: 'template',
+  centerMode: 'color',   // 色で分けられない対象は、自動で模様の照合に切り替わる
   centroidRefine: false,
   markerMode: 'white',
   centroidLevel: 0.5,

@@ -840,7 +840,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           中心の求め方
         </div>
         <div style={{ display: 'flex', gap: '6px' }}>
-          {([['template', '模様で照合'], ['color', '色で追う']] as const).map(([id, label]) => (
+          {([['color', '色で追う'], ['template', '模様で照合']] as const).map(([id, label]) => (
             <button key={id}
               className={`btn btn-sm ${tracking.centerMode === id ? 'btn-primary' : 'btn-secondary'}`}
               onClick={() => onUpdateTracking({ ...tracking, centerMode: id })}
@@ -851,7 +851,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         </div>
         <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '8px', lineHeight: 1.6 }}>
           {tracking.centerMode === 'color'
-            ? '枠の中の色のかたまりを探し、その重心を中心にします。赤い球など、背景と色がはっきり違う対象に向きます。枠は対象より少し大きく置いてください。'
+            ? '枠の中の色のかたまりを探し、その重心を中心にします。赤い球など、背景と色がはっきり違う対象に向きます。枠は対象より少し大きく置いてください。色で分けられない対象は、自動で「模様で照合」に切り替わります。'
             : '枠を置いたコマの模様と照合します。白シールなど、色味の無い目印に向きます。色のはっきりした球なら「色で追う」のほうが、位置がずれにくくなります。'}
         </div>
       </div>
